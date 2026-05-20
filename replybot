@@ -1,0 +1,155 @@
+import asyncio
+import random
+import requests
+from datetime import datetime
+from playwright.async_api import async_playwright
+
+# --- CONFIGURATION ---
+ITEM_NAME = "Vehicle" 
+BOT_LIMIT = 2 
+MAX_CHATS_PER_RUN = 4 
+PIN_CODE = "******"//use if facebook asks for code
+
+# --- AI INTEGRATION FUNCTION ---
+def get_ai_variation(base_text):
+    prompt = f"""
+    You are a luxury vehicle rental assistant. Rephrase the following message to sound natural, professional, and welcoming.
+    Keep the exact same core meaning. Output ONLY the rephrased message. No introductions, no quotes, no extra text.
+    
+    Original: "{base_text}"
+    """
+    try:
+        response = requests.post('http://localhost:11434/api/generate', 
+            json={"model": "llama3", "prompt": prompt, "stream": False},
+            timeout=10)
+        # Strip out any random quotes the AI might try to add
+        return response.json()['response'].strip().strip('"').strip("'")
+    except Exception as e:
+        print(f"AI Engine offline or error: {e}. Using default response.")
+        return base_text # Fallback to standard text if Ollama isn't running
+
+async def run_bot():
+    # --- STEP 0: TIME RESTRICTION ---
+    current_hour = datetime.now().hour
+    if 1 <= current_hour < 7:
+        print(f"[{datetime.now().strftime('%H:%M')}] Sleeping until 7 AM...")
+        return
+
+    async with async_playwright() as p:
+        browser = await p.firefox.launch(headless=False) 
+        context = await browser.new_context(
+            viewport={'width': 1280, 'height': 720}, 
+            storage_state="auth.json"
+        )
+        page = await context.new_page()
+
+        try:
+            print("Accessing Messenger...")
+            await page.goto("https://www.facebook.com/messages/t/marketplace", wait_until="domcontentloaded", timeout=60000)
+            
+            # --- AGGRESSIVE DIGIT-BY-DIGIT PIN ENTRY ---
+            print("Waiting for PIN box...")
+            await asyncio.sleep(12) 
+            
+            pin_selector = 'input[type="password"], input[inputmode="numeric"], [aria-label*="PIN"]'
+            pin_input = page.locator(pin_selector).first
+            
+            if await pin_input.is_visible(timeout=8000):
+                print("PIN box detected. Clicking to focus...")
+                await pin_input.click(force=True, click_count=2)
+                await asyncio.sleep(1.5)
+                
+                print(f"Typing PIN digit-by-digit...")
+                for digit in PIN_CODE:
+                    await page.keyboard.press(digit)
+                    await asyncio.sleep(0.2) 
+                
+                await page.keyboard.press("Enter")
+                print("PIN entered. Waiting 20s for decryption...")
+                await asyncio.sleep(20)
+            else:
+                print("PIN box not found. Checking if already unlocked...")
+
+            # --- STEP 1: ACTIVATE MARKETPLACE FOLDER ---
+            print("Activating Marketplace folder...")
+            marketplace_btn = page.get_by_text("Marketplace", exact=True).first
+            
+            try:
+                await marketplace_btn.wait_for(state="visible", timeout=15000)
+                await marketplace_btn.click(force=True)
+                print("Marketplace button clicked successfully.")
+            except Exception as e:
+                print(f"Could not find Marketplace text: {e}")
+                try:
+                    await page.get_by_role("link", name="Marketplace").click(force=True)
+                except:
+                    print("Manual intervention might be needed.")
+            
+            await asyncio.sleep(8) 
+
+            # --- STEP 2: SCAN SIDEBAR ---
+            inquiry_rows = page.locator('div[role="row"]').filter(
+                has_text="is waiting for your"
+            ).or_(
+                page.locator('div[role="row"]').filter(has_text="sent you a")
+            )
+
+            total_found = await inquiry_rows.count()
+            print(f"Found {total_found} leads.")
+
+            # --- STEP 3: FAST LOOP ---
+            for i in range(min(total_found, MAX_CHATS_PER_RUN)):
+                print(f"\nProcessing Lead {i + 1}...")
+                await inquiry_rows.nth(i).click(force=True)
+                await asyncio.sleep(6) 
+
+                my_replies = page.locator('div[data-testid="outgoing_message"]')
+                my_reply_count = await my_replies.count()
+
+                # --- AI LOGIC & ANTI-DUPLICATE ---
+                if my_reply_count >= BOT_LIMIT:
+                    print("Already sent the maximum number of messages to this lead. Skipping.")
+                    continue
+
+                customer_msgs = page.locator('div[role="presentation"] [dir="auto"]')
+                last_cust_text = await customer_msgs.last.inner_text() if await customer_msgs.count() > 0 else ""
+
+                reply = None
+                if my_reply_count == 0:
+                    print("Lead is brand new. Asking AI for an initial response variation...")
+                    base_msg = f"Yes, the {ITEM_NAME} is available! What day and time were you looking to rent it?"
+                    reply = get_ai_variation(base_msg)
+                
+                # We only send the follow up if we already sent 1 message AND the customer actually replied 
+                # (meaning their last message doesn't contain the default "available" FB text)
+                elif my_reply_count == 1 and "available" not in last_cust_text.lower():
+                    print("Customer replied. Asking AI for a follow-up response variation...")
+                    base_msg = "Perfect. To move forward, please send over a copy of your driver's license and insurance information."
+                    reply = get_ai_variation(base_msg)
+                else:
+                    print("Waiting on customer to reply to our last message. Skipping.")
+                    continue
+
+                # --- TYPING LOGIC ---
+                if reply:
+                    message_box = page.locator('div[role="textbox"], [contenteditable="true"]').first
+                    await message_box.click(force=True, click_count=2)
+                    await asyncio.sleep(2)
+                    
+                    print(f"Bot will type: {reply}")
+                    await page.keyboard.type(reply, delay=110)
+                    await asyncio.sleep(1)
+                    await page.keyboard.press("Enter")
+                    await asyncio.sleep(3)
+                
+            print("Run complete.")
+            await context.storage_state(path="auth.json")
+
+        except Exception as e:
+            print(f"Error: {e}")
+            await page.screenshot(path="bot_error.png")
+        finally:
+            await browser.close()
+
+if __name__ == "__main__":
+    asyncio.run(run_bot())
